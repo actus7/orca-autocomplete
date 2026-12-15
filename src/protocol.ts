@@ -18,7 +18,15 @@ declare module 'orca' {
   }
   export type StatusState = 'on' | 'off' | 'setup' | 'slow' | 'error'
   /** How a provider is asked; see ProviderFormat in src/complete.ts. */
-  export type ProviderFormatName = 'openai' | 'anthropic' | 'ollama' | 'mistral-fim'
+  export type ProviderFormatName = 'openai' | 'anthropic' | 'ollama' | 'mistral-fim' | 'copilot'
+  /** GitHub Copilot's sign-in, as its language server reports it; see src/copilot/client.ts. */
+  export type CopilotAuthState =
+    | { state: 'missing' }
+    | { state: 'starting' }
+    | { state: 'signed-out' }
+    | { state: 'signed-in'; user: string }
+    | { state: 'no-access'; user: string }
+    | { state: 'error'; message: string }
   export type StatsSnapshot = {
     model: string
     /** When counting started (ms since 1970). */
@@ -47,8 +55,10 @@ declare module 'orca' {
     host: string
     model: string
     hasKey: boolean
-    /** Where the code near the cursor goes: nowhere (AI off or not set up), this computer, or a server elsewhere. */
-    destination: 'none' | 'local' | 'remote'
+    /** Where the code near the cursor goes: nowhere (AI off or not set up), this computer, a server elsewhere, or GitHub Copilot. */
+    destination: 'none' | 'local' | 'remote' | 'copilot'
+    /** Copilot's sign-in while Copilot is the provider; null for every other provider. */
+    copilot: CopilotAuthState | null
   }
 
   interface PluginRequests {
@@ -98,7 +108,8 @@ declare module 'orca' {
     }
     /** What became of a suggestion the editor showed. Kept on this computer only, for the statistics in the panel. */
     'metrics.event': {
-      input: { id: number; kind: 'shown' | 'accepted' | 'partial' | 'kept' | 'undone' | 'stale' }
+      /** `length`, for `partial`: characters of the suggestion taken so far, from its start (Copilot wants it). */
+      input: { id: number; kind: 'shown' | 'accepted' | 'partial' | 'kept' | 'undone' | 'stale'; length?: number }
       output: Record<string, never>
     }
     /** How the suggestions of the model in use have done so far. */
@@ -116,6 +127,19 @@ declare module 'orca' {
       input: { baseUrl: string }
       output: { usage: Record<string, { ms: number; uses: number }> }
     }
+    /** Starts GitHub's Copilot language server if needed and asks who is signed in. `server`: where it was found. */
+    'copilot.status': {
+      input: Record<string, never>
+      output: { auth: CopilotAuthState; server: 'path' | 'downloaded' | null }
+    }
+    /** Starts GitHub's device flow: the code to type at the address. The new state arrives as `status.changed`. */
+    'copilot.signIn': {
+      input: Record<string, never>
+      output: { ok: boolean; message: string; userCode?: string; verificationUri?: string; alreadySignedIn?: string }
+    }
+    'copilot.signOut': { input: Record<string, never>; output: { auth: CopilotAuthState } }
+    /** Downloads GitHub's Copilot language server from the npm registry; `message` is the version, or why not. */
+    'copilot.install': { input: Record<string, never>; output: { ok: boolean; message: string } }
     /** One real completion against the configured provider. */
     'provider.test': {
       input: Record<string, never>

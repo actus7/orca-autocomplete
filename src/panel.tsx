@@ -8,6 +8,7 @@ import {
   Heading,
   Input,
   KeyValue,
+  Link,
   plugin,
   Progress,
   read,
@@ -23,6 +24,7 @@ import {
   Tab,
   Tabs,
   Text,
+  type CopilotAuthState,
   type PanelContext,
   type StatsSnapshot,
   type StatusSnapshot
@@ -76,6 +78,59 @@ const loadError = atom<string | null>(null)
 const confirmingReset = atom(false)
 let modelsRun = 0
 let benchRun = 0
+// GitHub Copilot: its sign-in as the worker last said, the device code while signing in, and the download.
+const copilotAuth = atom<CopilotAuthState | null>(null)
+const copilotServer = atom<'path' | 'downloaded' | null>(null)
+const copilotCode = atom<{ userCode: string; verificationUri: string } | null>(null)
+const copilotBusy = atom<'signing-in' | 'installing' | null>(null)
+const copilotMessage = atom<{ ok: boolean; text: string } | null>(null)
+
+const isCopilot = (): boolean => presetById(read(presetId)).format === 'copilot'
+
+/** Starts GitHub's server if needed and asks who is signed in. */
+async function loadCopilot(): Promise<void> {
+  const answer = await plugin.request('copilot.status', {})
+  set(copilotAuth, answer.auth)
+  set(copilotServer, answer.server)
+}
+
+async function copilotSignIn(): Promise<void> {
+  set(copilotBusy, 'signing-in')
+  set(copilotMessage, null)
+  try {
+    const answer = await plugin.request('copilot.signIn', {})
+    if (!answer.ok) {
+      set(copilotMessage, { ok: false, text: answer.message })
+    } else if (answer.userCode && answer.verificationUri) {
+      set(copilotCode, { userCode: answer.userCode, verificationUri: answer.verificationUri })
+    } else {
+      await loadCopilot()
+    }
+  } catch (error) {
+    set(copilotMessage, { ok: false, text: errorMessage(error) })
+  } finally {
+    set(copilotBusy, null)
+  }
+}
+
+async function copilotSignOut(): Promise<void> {
+  set(copilotCode, null)
+  set(copilotAuth, (await plugin.request('copilot.signOut', {})).auth)
+}
+
+async function copilotInstall(): Promise<void> {
+  set(copilotBusy, 'installing')
+  set(copilotMessage, null)
+  try {
+    const answer = await plugin.request('copilot.install', {}, { timeoutMs: 10 * 60_000 })
+    set(copilotMessage, answer.ok ? { ok: true, text: tr('copilot.installed', { version: answer.message }) } : { ok: false, text: tr('copilot.installFailed', { reason: answer.message }) })
+    await loadCopilot()
+  } catch (error) {
+    set(copilotMessage, { ok: false, text: tr('copilot.installFailed', { reason: errorMessage(error) }) })
+  } finally {
+    set(copilotBusy, null)
+  }
+}
 
 // The provider as it was last read from the settings, to tell a change of it from a change of anything else.
 const savedProvider = atom('')
@@ -99,6 +154,10 @@ async function loadSettings(): Promise<void> {
 
 /** Whether asking the provider for its models can work: an address, and a key when one is needed. */
 function canLoadModels(hasKey: boolean): boolean {
+  // Why never for Copilot: GitHub's server picks the model, and this plugin never calls Copilot's API itself.
+  if (isCopilot()) {
+    return false
+  }
   const kind = presetById(read(presetId)).keyKind
   return Boolean(hostOf(read(baseUrl))) && (kind !== 'required' || hasKey || read(draftKey).trim() !== '')
 }
@@ -202,6 +261,9 @@ export function setup(ctx: PanelContext): void {
     set(status, snapshot)
     void loadUsage().catch(() => undefined)
     void loadStats().catch(() => undefined)
+    if (isCopilot()) {
+      void loadCopilot().catch(() => undefined)
+    }
     if (canLoadModels(snapshot.hasKey)) {
       await loadModels()
     }
@@ -209,6 +271,12 @@ export function setup(ctx: PanelContext): void {
   ctx.subscriptions.push(
     plugin.on('status.changed', (snapshot) => {
       set(status, snapshot)
+      if (snapshot.copilot) {
+        set(copilotAuth, snapshot.copilot)
+        if (snapshot.copilot.state === 'signed-in') {
+          set(copilotCode, null)
+        }
+      }
       // Why: a test that failed is old news once suggestions work; left up, it says "could not connect" over them.
       if (snapshot.state === 'on' && read(outcome)?.ok === false) {
         set(outcome, null)
@@ -230,7 +298,9 @@ function choosePreset(id: string): void {
     set(model, preset.model)
   }
   void loadUsage().catch(() => undefined)
-  if (preset.keyKind === 'none') {
+  if (preset.format === 'copilot') {
+    void loadCopilot().catch((error: unknown) => set(copilotMessage, { ok: false, text: errorMessage(error) }))
+  } else if (preset.keyKind === 'none') {
     void loadModels()
   }
 }
@@ -299,6 +369,13 @@ function Notice() {
     ) : (
       <Callout tone="danger" icon="error" title={tr('test.fail.title')}>
         {result.message}
+      </Callout>
+    )
+  }
+  if (current?.state === 'setup' && isCopilot()) {
+    return (
+      <Callout tone="warning" icon="info" title={tr('setup.title')}>
+        {read(copilotAuth)?.state === 'missing' ? tr('copilot.missing') : tr('copilot.signInFirst')}
       </Callout>
     )
   }
@@ -571,6 +648,68 @@ function ModelField(props: { hasKey: boolean }) {
   )
 }
 
+/** The GitHub side of Copilot: whether GitHub's server is here, who is signed in, and the device-flow sign-in. */
+function CopilotAccount() {
+  const auth = read(copilotAuth)
+  const code = read(copilotCode)
+  const busy = read(copilotBusy)
+  const message = read(copilotMessage)
+  const server = read(copilotServer)
+  return (
+    <Stack gap="sm">
+      <Text muted size="sm">{tr('copilot.about')}</Text>
+      {!auth || auth.state === 'starting' ? <Spinner label={tr('copilot.checking')} /> : null}
+      {auth?.state === 'missing' ? (
+        <Stack gap="xs">
+          <Text size="sm">{tr('copilot.missing')}</Text>
+          <Text muted size="sm">{tr('copilot.missingHint')}</Text>
+          {busy === 'installing' ? (
+            <Spinner label={tr('copilot.installing')} />
+          ) : (
+            <Row>
+              <Button size="sm" icon="download" onPress={() => void copilotInstall()}>
+                {tr('copilot.install')}
+              </Button>
+            </Row>
+          )}
+        </Stack>
+      ) : null}
+      {auth?.state === 'signed-in' ? (
+        <Row justify="between" align="center">
+          <Text size="sm">{tr('copilot.signedIn', { user: auth.user })}</Text>
+          <Button variant="ghost" size="sm" onPress={() => void copilotSignOut()}>
+            {tr('copilot.signOut')}
+          </Button>
+        </Row>
+      ) : null}
+      {auth?.state === 'no-access' ? <Text tone="warning" size="sm">{tr('copilot.noAccess', { user: auth.user })}</Text> : null}
+      {auth?.state === 'error' ? <Text tone="danger" size="sm">{auth.message}</Text> : null}
+      {auth?.state === 'signed-out' && !code ? <Text size="sm">{tr('copilot.signedOut')}</Text> : null}
+      {code && auth?.state !== 'signed-in' ? (
+        <Stack gap="xs">
+          <Heading level={3}>{tr('copilot.code', { code: code.userCode })}</Heading>
+          <Text muted size="sm">{tr('copilot.codeHint')}</Text>
+          <Link href={code.verificationUri}>{tr('copilot.openPage', { url: code.verificationUri.replace(/^https:\/\//, '') })}</Link>
+        </Stack>
+      ) : null}
+      {auth && (auth.state === 'signed-out' || auth.state === 'no-access' || auth.state === 'error') ? (
+        <Row>
+          {auth.state === 'signed-out' ? (
+            <Button size="sm" icon="link" disabled={busy !== null} onPress={() => void copilotSignIn()}>
+              {busy === 'signing-in' ? tr('copilot.checking') : tr('copilot.signIn')}
+            </Button>
+          ) : null}
+          <Button variant="ghost" size="sm" icon="refresh" onPress={() => void loadCopilot().catch(() => undefined)}>
+            {tr('copilot.check')}
+          </Button>
+        </Row>
+      ) : null}
+      {message ? <Text tone={message.ok ? 'success' : 'danger'} size="sm">{message.text}</Text> : null}
+      {server && auth?.state !== 'missing' ? <Text muted size="sm">{tr(`copilot.server.${server}`)}</Text> : null}
+    </Stack>
+  )
+}
+
 function ProviderForm(props: { hasKey: boolean }) {
   const preset = presetById(read(presetId))
   const busy = read(testing)
@@ -582,9 +721,15 @@ function ProviderForm(props: { hasKey: boolean }) {
         options={PRESETS.map((p) => ({ value: p.id, label: tr(`preset.${p.id}`) }))}
         onChange={choosePreset}
       />
-      <BaseUrlField />
-      <KeyField hasKey={props.hasKey} />
-      <ModelField hasKey={props.hasKey} />
+      {preset.format === 'copilot' ? (
+        <CopilotAccount />
+      ) : (
+        <>
+          <BaseUrlField />
+          <KeyField hasKey={props.hasKey} />
+          <ModelField hasKey={props.hasKey} />
+        </>
+      )}
       <Button icon="check" disabled={busy} onPress={() => void saveAndTest()}>
         {busy ? tr('testing') : tr('saveTest')}
       </Button>
@@ -701,7 +846,7 @@ export default function Panel() {
         title={tr('provider.title')}
         description={summary(
           preset.baseUrl === null ? hostOf(read(baseUrl)) : tr(`preset.${preset.id}`),
-          read(model)
+          preset.format === 'copilot' ? '' : read(model)
         )}
         open={read(providerOpen) ?? needsAttention}
         onChange={(open) => set(providerOpen, open)}
