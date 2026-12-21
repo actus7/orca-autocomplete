@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -64,44 +64,47 @@ test('an installed server on PATH comes before a downloaded one, and the newest 
       mkdirSync(join(root, version))
       writeFileSync(join(root, version, 'copilot-language-server'), '')
     }
-    const downloaded = await findServer({ env: { PATH: '/nowhere' }, platform: 'linux', dataDir: root })
+    const downloaded = await findServer({ env: { PATH: join(root, 'absent') }, platform: 'linux', dataDir: root })
     assert.deepEqual(downloaded, { command: join(root, '1.10.0', 'copilot-language-server'), args: ['--stdio'], source: 'downloaded' })
     const onPath = await findServer({ env: { PATH: join(root, '1.9.0') }, platform: 'linux', dataDir: root })
     assert.equal(onPath?.source, 'path')
-    assert.equal(await findServer({ env: { PATH: '/nowhere' }, platform: 'linux', dataDir: join(root, 'none') }), null)
+    assert.equal(await findServer({ env: { PATH: join(root, 'absent') }, platform: 'linux', dataDir: join(root, 'none') }), null)
   } finally {
     rmSync(root, { recursive: true, force: true })
   }
 })
 
-function registry(archive: Buffer, integrity = `sha512-${createHash('sha512').update(archive).digest('base64')}`) {
+function registry(
+  archive: Buffer,
+  integrity = `sha512-${createHash('sha512').update(archive).digest('base64')}`,
+  version = '1.2.3'
+) {
   const asked: string[] = []
-  const fetch = async (url: string) => {
+  const modes: RequestRedirect[] = []
+  const fetch = async (url: string, init: RequestInit) => {
     asked.push(url)
-    const body = url.endsWith('/latest')
-      ? { version: '1.2.3', dist: { tarball: 'https://registry.npmjs.org/@github/x/-/x-1.2.3.tgz', integrity } }
-      : null
-    return {
-      ok: true,
-      status: 200,
-      json: async () => body,
-      arrayBuffer: async () => archive.buffer.slice(archive.byteOffset, archive.byteOffset + archive.byteLength) as ArrayBuffer
+    modes.push(init.redirect ?? 'follow')
+    if (url.endsWith('/latest')) {
+      const name = 'copilot-language-server-linux-x64'
+      return Response.json({ version, dist: { tarball: `https://registry.npmjs.org/@github/${name}/-/${name}-${version}.tgz`, integrity } })
     }
+    return new Response(new Uint8Array(archive))
   }
-  return { fetch, asked }
+  return { fetch, asked, modes }
 }
 
 test('a download is checked, unpacked into a folder named for its version, and left executable', async () => {
   const root = mkdtempSync(join(tmpdir(), 'orca-copilot-'))
   try {
     const archive = gzipSync(tar([{ path: 'package/copilot-language-server', data: '#!/bin/sh\n', mode: 0o755 }, { path: 'package/package.json', data: '{}' }]))
-    const { fetch, asked } = registry(archive)
+    const { fetch, asked, modes } = registry(archive)
     const result = await downloadServer({ fetch, platform: 'linux', arch: 'x64', dataDir: root })
     assert.equal(result.version, '1.2.3')
     assert.equal(result.command, join(root, '1.2.3', 'copilot-language-server'))
     assert.equal(readFileSync(result.command, 'utf8'), '#!/bin/sh\n')
     assert.equal(statSync(result.command).mode & 0o111, 0o111)
     assert.equal(asked[0], 'https://registry.npmjs.org/@github%2fcopilot-language-server-linux-x64/latest')
+    assert.deepEqual(modes, ['error', 'error'])
   } finally {
     rmSync(root, { recursive: true, force: true })
   }
@@ -111,9 +114,46 @@ test('a download that does not match the published checksum writes nothing', asy
   const root = mkdtempSync(join(tmpdir(), 'orca-copilot-'))
   try {
     const archive = gzipSync(tar([{ path: 'package/copilot-language-server', data: 'x' }]))
-    const { fetch } = registry(archive, 'sha512-AAAA')
+    const { fetch } = registry(archive, `sha512-${createHash('sha512').update('different input').digest('base64')}`)
     await assert.rejects(downloadServer({ fetch, platform: 'linux', arch: 'x64', dataDir: root }), /checksum/)
     assert.equal(await findServer({ env: { PATH: '' }, platform: 'linux', dataDir: root }), null)
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('noncanonical version metadata does not start a download', async () => {
+  const { fetch, asked } = registry(Buffer.alloc(0), undefined, '1.2')
+  await assert.rejects(downloadServer({ fetch, platform: 'linux', arch: 'x64' }), /unexpected answer/)
+  assert.equal(asked.length, 1)
+})
+
+test('a redirect response is rejected without following it', async () => {
+  const fetch = async (_url: string, init: RequestInit) => {
+    assert.equal(init.redirect, 'error')
+    return new Response(null, { status: 302 })
+  }
+  await assert.rejects(downloadServer({ fetch, platform: 'linux', arch: 'x64' }), /redirected/)
+})
+
+test('metadata and streamed archives respect size limits without trusting headers', async () => {
+  const { fetch } = registry(gzipSync(tar([{ path: 'package/example', data: 'small fixture' }])))
+  const options = { fetch, platform: 'linux', arch: 'x64' }
+  await assert.rejects(downloadServer({ ...options, limits: { metadata: 8 } }), /size limit/)
+  await assert.rejects(downloadServer({ ...options, limits: { archive: 8 } }), /size limit/)
+  await assert.rejects(downloadServer({ ...options, limits: { unpacked: 256 } }), { code: 'ERR_BUFFER_TOO_LARGE' })
+})
+
+test('an existing version is preserved and staging is cleaned up after a refused replacement', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'orca-copilot-'))
+  try {
+    const installed = join(root, '1.2.3', 'copilot-language-server')
+    mkdirSync(join(root, '1.2.3'))
+    writeFileSync(installed, 'original')
+    const { fetch } = registry(gzipSync(tar([{ path: 'package/copilot-language-server', data: 'replacement' }])))
+    await assert.rejects(downloadServer({ fetch, platform: 'linux', arch: 'x64', dataDir: root }))
+    assert.equal(readFileSync(installed, 'utf8'), 'original')
+    assert.deepEqual(readdirSync(root), ['1.2.3'])
   } finally {
     rmSync(root, { recursive: true, force: true })
   }

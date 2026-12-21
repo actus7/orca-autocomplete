@@ -6,14 +6,21 @@
 // SHA-512 is checked against the registry's before anything is written.
 import { createHash } from 'node:crypto'
 import { existsSync } from 'node:fs'
-import { chmod, mkdir, readdir, rename, rm, writeFile } from 'node:fs/promises'
+import { lstat, mkdir, mkdtemp, readdir, rename, rm, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
-import { dirname, join, normalize, sep } from 'node:path'
+import { dirname, join } from 'node:path'
 import { gunzipSync } from 'node:zlib'
 import { findExecutable } from '../lsp/servers.ts'
 
 export const SERVER_COMMAND = 'copilot-language-server'
 const REGISTRY = 'https://registry.npmjs.org'
+const LIMITS = { metadata: 256 * 1024, archive: 96 * 1024 * 1024, unpacked: 192 * 1024 * 1024 }
+const MAX_ENTRIES = 4096
+
+function isVersion(value: unknown): value is string {
+  return typeof value === 'string' && value.length <= 128 &&
+    /^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?![\s\S])/.test(value)
+}
 
 export type ServerLaunch = { command: string; args: string[]; source: 'path' | 'downloaded' }
 
@@ -55,8 +62,8 @@ export async function findServer(
   }
   const root = options.dataDir ?? dataDirectory(platform)
   // Why the newest folder: a download lands in a folder named for its version, and an older one may remain.
-  const versions = await readdir(root).catch(() => [] as string[])
-  for (const version of versions.filter((name) => /^\d+\.\d+\.\d+/.test(name)).sort(compareVersions).reverse()) {
+  const versions = await readdir(root, { withFileTypes: true }).catch(() => [])
+  for (const version of versions.filter((entry) => entry.isDirectory() && isVersion(entry.name)).map((entry) => entry.name).sort(compareVersions).reverse()) {
     const candidate = join(root, version, executableName(platform))
     if (exists(candidate)) {
       return { command: candidate, args: ['--stdio'], source: 'downloaded' }
@@ -88,95 +95,148 @@ export function readTar(archive: Buffer): TarEntry[] {
   }
   let offset = 0
   let longName: string | null = null
+  let count = 0
   while (offset + 512 <= archive.length) {
     const header = archive.subarray(offset, offset + 512)
     if (header.every((byte) => byte === 0)) {
       break
     }
-    const size = Number.parseInt(text(offset + 124, 12).trim() || '0', 8)
+    if (++count > MAX_ENTRIES) throw new Error('the archive has too many entries')
+    const sizeField = text(offset + 124, 12).trim()
+    if (!/^[0-7]+$/.test(sizeField)) throw new Error('the archive has an invalid entry size')
+    const size = Number.parseInt(sizeField, 8)
     const type = String.fromCharCode(header[156] || 48)
     const prefix = text(offset + 345, 155)
     const name = longName ?? (prefix ? `${prefix}/${text(offset, 100)}` : text(offset, 100))
     longName = null
     const dataStart = offset + 512
+    const next = dataStart + Math.ceil(size / 512) * 512
+    if (next > archive.length) throw new Error('the archive has a truncated entry')
     const data = archive.subarray(dataStart, dataStart + size)
     if (type === 'L') {
       longName = data.toString('utf8').replace(/\0+$/, '')
     } else if (type === '0' || type === '\0' || type === '7') {
-      entries.push({ path: name, mode: Number.parseInt(text(offset + 100, 8).trim() || '644', 8), data: Buffer.from(data) })
+      entries.push({ path: name, mode: Number.parseInt(text(offset + 100, 8).trim() || '644', 8), data })
     }
-    offset = dataStart + Math.ceil(size / 512) * 512
+    offset = next
   }
   return entries
 }
 
 /** The path of an archive entry under `package/` inside `target`, or null for anything that would land elsewhere. */
 export function safeTarget(target: string, entryPath: string): string | null {
-  if (!entryPath.startsWith('package/')) {
-    return null
-  }
-  const relative = normalize(entryPath.slice('package/'.length))
-  if (!relative || relative === '.' || relative.startsWith('..') || relative.startsWith(sep) || /^[a-zA-Z]:/.test(relative)) {
-    return null
-  }
-  return join(target, relative)
+  if (!entryPath.startsWith('package/')) return null
+  const parts = entryPath.slice('package/'.length).split('/')
+  // Reject ambiguous path components on all platforms, not only on the host running the test.
+  if (parts.length > 32 || parts.some((part) => !part || /[\\:\x00-\x1f<>?"|*]|[. ]$/.test(part) || /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(part))) return null
+  return join(target, ...parts)
 }
 
-type Fetch = (url: string) => Promise<{ ok: boolean; status: number; json(): Promise<unknown>; arrayBuffer(): Promise<ArrayBuffer> }>
+type Fetch = (url: string, init: RequestInit) => Promise<Response>
+
+/** Bound the streamed response even when the server omits or misstates Content-Length. */
+async function readBounded(response: Response, limit: number): Promise<Buffer> {
+  const length = response.headers.get('content-length')
+  if (length !== null && Number(length) > limit) {
+    await response.body?.cancel().catch(() => {})
+    throw new Error('the registry response exceeds its size limit')
+  }
+  if (!response.body) throw new Error('the registry response is empty')
+  const reader = response.body.getReader()
+  const chunks: Buffer[] = []
+  let total = 0
+  try {
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) break
+      total += value.byteLength
+      if (total > limit) {
+        await reader.cancel().catch(() => {})
+        throw new Error('the registry response exceeds its size limit')
+      }
+      chunks.push(Buffer.from(value.buffer, value.byteOffset, value.byteLength))
+    }
+    return Buffer.concat(chunks, total)
+  } finally {
+    reader.releaseLock()
+  }
+}
 
 export type DownloadResult = { version: string; command: string }
 
-/**
- * Downloads GitHub's server for this computer from the npm registry, checks it against the registry's
- * SHA-512, and unpacks it into the data folder. Only registry.npmjs.org is ever contacted.
- */
+/** Downloads and verifies the platform package using only npm's registry. */
 export async function downloadServer(
-  options: { fetch?: Fetch; platform?: string; arch?: string; dataDir?: string; signal?: AbortSignal } = {}
+  options: {
+    fetch?: Fetch
+    platform?: string
+    arch?: string
+    dataDir?: string
+    signal?: AbortSignal
+    limits?: Partial<typeof LIMITS>
+  } = {}
 ): Promise<DownloadResult> {
   const platform = options.platform ?? process.platform
   const name = platformPackage(platform, options.arch ?? process.arch)
   if (!name) {
     throw new Error(`GitHub publishes no Copilot language server for ${platform}-${options.arch ?? process.arch}`)
   }
-  const get: Fetch = options.fetch ?? ((url) => fetch(url, { signal: options.signal }))
-  const meta = await get(`${REGISTRY}/${name.replace('/', '%2f')}/latest`)
-  if (!meta.ok) {
-    throw new Error(`the npm registry answered HTTP ${meta.status}`)
+  const deadline = AbortSignal.timeout(120_000)
+  const signal = options.signal ? AbortSignal.any([options.signal, deadline]) : deadline
+  const fetcher = options.fetch ?? fetch
+  const get = async (url: string) => {
+    const response = await fetcher(url, { signal, redirect: 'error' })
+    if (response.redirected || (response.status >= 300 && response.status < 400)) {
+      await response.body?.cancel().catch(() => {})
+      throw new Error('the npm registry unexpectedly redirected the request')
+    }
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => {})
+      throw new Error(`the npm registry answered HTTP ${response.status}`)
+    }
+    return response
   }
-  const info = (await meta.json()) as { version?: unknown; dist?: { tarball?: unknown; integrity?: unknown } }
-  const version = String(info.version ?? '')
-  const tarball = String(info.dist?.tarball ?? '')
-  const integrity = String(info.dist?.integrity ?? '')
-  if (!/^\d+\.\d+\.\d+/.test(version) || new URL(tarball).origin !== REGISTRY || !integrity.startsWith('sha512-')) {
+  const cap = (key: keyof typeof LIMITS) => Math.min(LIMITS[key], options.limits?.[key] ?? LIMITS[key])
+  const meta = await get(`${REGISTRY}/${name.replace('/', '%2f')}/latest`)
+  const info = JSON.parse((await readBounded(meta, cap('metadata'))).toString('utf8')) as {
+    version?: unknown
+    dist?: { tarball?: unknown; integrity?: unknown }
+  } | null
+  const version = info?.version
+  const tarball = info?.dist?.tarball
+  const integrity = info?.dist?.integrity
+  let url: URL | null = null
+  if (typeof tarball === 'string') {
+    try { url = new URL(tarball) } catch { /* reported with the other invalid metadata */ }
+  }
+  const packageName = name.slice(name.indexOf('/') + 1)
+  if (!isVersion(version) || !url || url.origin !== REGISTRY || url.username || url.password || url.hash || url.search ||
+      url.pathname !== `/${name}/-/${packageName}-${version}.tgz` ||
+      typeof integrity !== 'string' || !/^sha512-[A-Za-z0-9+/]{86}==$/.test(integrity)) {
     throw new Error('the npm registry gave an unexpected answer')
   }
-  const response = await get(tarball)
-  if (!response.ok) {
-    throw new Error(`the download answered HTTP ${response.status}`)
-  }
-  const archive = Buffer.from(await response.arrayBuffer())
+  const archive = await readBounded(await get(url.href), cap('archive'))
   const digest = `sha512-${createHash('sha512').update(archive).digest('base64')}`
   if (digest !== integrity) {
     throw new Error('the download does not match the checksum the npm registry publishes')
   }
+
+  const entries = readTar(gunzipSync(archive, { maxOutputLength: cap('unpacked') }))
   const root = options.dataDir ?? dataDirectory(platform)
   const target = join(root, version)
-  const staging = `${target}.partial-${process.pid}`
-  await rm(staging, { recursive: true, force: true })
+  await mkdir(root, { recursive: true, mode: 0o700 })
+  const staging = await mkdtemp(join(root, '.partial-'))
   try {
-    for (const entry of readTar(gunzipSync(archive))) {
+    for (const entry of entries) {
       const path = safeTarget(staging, entry.path)
-      if (path) {
-        await mkdir(dirname(path), { recursive: true })
-        await writeFile(path, entry.data)
-        await chmod(path, entry.mode & 0o755)
-      }
+      if (!path) continue
+      await mkdir(dirname(path), { recursive: true })
+      await writeFile(path, entry.data, { flag: 'wx', mode: entry.mode & 0o755 })
     }
-    const command = join(staging, executableName(platform))
-    if (!existsSync(command)) {
+    const executable = await lstat(join(staging, executableName(platform))).catch(() => null)
+    if (!executable?.isFile()) {
       throw new Error('the package holds no server executable')
     }
-    await rm(target, { recursive: true, force: true })
+    // A failed update or competing installer cannot erase an installed executable.
     await rename(staging, target)
   } finally {
     await rm(staging, { recursive: true, force: true })
