@@ -153,6 +153,23 @@ test('metadata and streamed archives respect size limits without trusting header
   await assert.rejects(downloadServer({ ...options, limits: { unpacked: 256 } }), { code: 'ERR_BUFFER_TOO_LARGE' })
 })
 
+test('the default archive limit accommodates the current official Linux package size and still has a ceiling', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'orca-copilot-'))
+  try {
+    const { fetch } = registry(gzipSync(tar([{ path: 'package/copilot-language-server', data: 'small fixture' }])))
+    const withLength = (length: number) => async (url: string, init: RequestInit) => {
+      const response = await fetch(url, init)
+      if (!url.endsWith('/latest')) response.headers.set('content-length', String(length))
+      return response
+    }
+    const options = { platform: 'linux', arch: 'x64', dataDir: root }
+    assert.equal((await downloadServer({ ...options, fetch: withLength(144_303_552) })).version, '1.2.3')
+    await assert.rejects(downloadServer({ ...options, fetch: withLength(161 * 1024 * 1024) }), /size limit/)
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
 test('an existing version is preserved and staging is cleaned up after a refused replacement', async () => {
   const root = mkdtempSync(join(tmpdir(), 'orca-copilot-'))
   try {

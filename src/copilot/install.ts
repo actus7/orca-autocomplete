@@ -14,7 +14,9 @@ import { findExecutable } from '../lsp/servers.ts'
 
 export const SERVER_COMMAND = 'copilot-language-server'
 const REGISTRY = 'https://registry.npmjs.org'
-const LIMITS = { metadata: 256 * 1024, archive: 96 * 1024 * 1024, unpacked: 192 * 1024 * 1024 }
+// Copilot 1.582.0 for Linux x64 is about 138 MiB compressed and 183 MiB unpacked.
+// Allow the official binary with some headroom while still bounding download and decompression.
+const LIMITS = { metadata: 256 * 1024, archive: 160 * 1024 * 1024, unpacked: 224 * 1024 * 1024 }
 const MAX_ENTRIES = 4096
 
 function isVersion(value: unknown): value is string {
