@@ -35,6 +35,10 @@ test('the data folder is the per-user application data folder', () => {
   assert.equal(dataDirectory('darwin', {}, '/Users/a'), '/Users/a/Library/Application Support/orca-autocomplete/copilot-language-server')
   assert.equal(dataDirectory('linux', { XDG_DATA_HOME: '/x' }, '/home/a'), '/x/orca-autocomplete/copilot-language-server')
   assert.equal(dataDirectory('linux', {}, '/home/a'), '/home/a/.local/share/orca-autocomplete/copilot-language-server')
+  assert.equal(
+    dataDirectory('win32', { LOCALAPPDATA: 'C:\\Local' }, 'C:\\Users\\a'),
+    'C:\\Local\\orca-autocomplete\\copilot-language-server'
+  )
 })
 
 test('versions compare by number, not by text', () => {
@@ -58,17 +62,19 @@ test('archive entries outside package/ or climbing out of the target are refused
 })
 
 test('an installed server on PATH comes before a downloaded one, and the newest download wins', async () => {
+  const platform = process.platform
+  const name = platform === 'win32' ? 'copilot-language-server.exe' : 'copilot-language-server'
   const root = mkdtempSync(join(tmpdir(), 'orca-copilot-'))
   try {
     for (const version of ['1.9.0', '1.10.0']) {
       mkdirSync(join(root, version))
-      writeFileSync(join(root, version, 'copilot-language-server'), '')
+      writeFileSync(join(root, version, name), '')
     }
-    const downloaded = await findServer({ env: { PATH: join(root, 'absent') }, platform: 'linux', dataDir: root })
-    assert.deepEqual(downloaded, { command: join(root, '1.10.0', 'copilot-language-server'), args: ['--stdio'], source: 'downloaded' })
-    const onPath = await findServer({ env: { PATH: join(root, '1.9.0') }, platform: 'linux', dataDir: root })
+    const downloaded = await findServer({ env: { PATH: join(root, 'absent') }, platform, dataDir: root })
+    assert.deepEqual(downloaded, { command: join(root, '1.10.0', name), args: ['--stdio'], source: 'downloaded' })
+    const onPath = await findServer({ env: { PATH: join(root, '1.9.0') }, platform, dataDir: root })
     assert.equal(onPath?.source, 'path')
-    assert.equal(await findServer({ env: { PATH: join(root, 'absent') }, platform: 'linux', dataDir: join(root, 'none') }), null)
+    assert.equal(await findServer({ env: { PATH: join(root, 'absent') }, platform, dataDir: join(root, 'none') }), null)
   } finally {
     rmSync(root, { recursive: true, force: true })
   }
@@ -77,7 +83,8 @@ test('an installed server on PATH comes before a downloaded one, and the newest 
 function registry(
   archive: Buffer,
   integrity = `sha512-${createHash('sha512').update(archive).digest('base64')}`,
-  version = '1.2.3'
+  version = '1.2.3',
+  platform = 'linux'
 ) {
   const asked: string[] = []
   const modes: RequestRedirect[] = []
@@ -85,7 +92,7 @@ function registry(
     asked.push(url)
     modes.push(init.redirect ?? 'follow')
     if (url.endsWith('/latest')) {
-      const name = 'copilot-language-server-linux-x64'
+      const name = `copilot-language-server-${platform}-x64`
       return Response.json({ version, dist: { tarball: `https://registry.npmjs.org/@github/${name}/-/${name}-${version}.tgz`, integrity } })
     }
     return new Response(new Uint8Array(archive))
@@ -94,16 +101,18 @@ function registry(
 }
 
 test('a download is checked, unpacked into a folder named for its version, and left executable', async () => {
+  const platform = process.platform
+  const name = platform === 'win32' ? 'copilot-language-server.exe' : 'copilot-language-server'
   const root = mkdtempSync(join(tmpdir(), 'orca-copilot-'))
   try {
-    const archive = gzipSync(tar([{ path: 'package/copilot-language-server', data: '#!/bin/sh\n', mode: 0o755 }, { path: 'package/package.json', data: '{}' }]))
-    const { fetch, asked, modes } = registry(archive)
-    const result = await downloadServer({ fetch, platform: 'linux', arch: 'x64', dataDir: root })
+    const archive = gzipSync(tar([{ path: `package/${name}`, data: '#!/bin/sh\n', mode: 0o755 }, { path: 'package/package.json', data: '{}' }]))
+    const { fetch, asked, modes } = registry(archive, undefined, '1.2.3', platform)
+    const result = await downloadServer({ fetch, platform, arch: 'x64', dataDir: root })
     assert.equal(result.version, '1.2.3')
-    assert.equal(result.command, join(root, '1.2.3', 'copilot-language-server'))
+    assert.equal(result.command, join(root, '1.2.3', name))
     assert.equal(readFileSync(result.command, 'utf8'), '#!/bin/sh\n')
-    assert.equal(statSync(result.command).mode & 0o111, 0o111)
-    assert.equal(asked[0], 'https://registry.npmjs.org/@github%2fcopilot-language-server-linux-x64/latest')
+    if (platform !== 'win32') assert.equal(statSync(result.command).mode & 0o111, 0o111)
+    assert.equal(asked[0], `https://registry.npmjs.org/@github%2fcopilot-language-server-${platform}-x64/latest`)
     assert.deepEqual(modes, ['error', 'error'])
   } finally {
     rmSync(root, { recursive: true, force: true })

@@ -8,7 +8,7 @@ import { createHash } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { lstat, mkdir, mkdtemp, readdir, rename, rm, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { dirname, join, posix, win32 } from 'node:path'
 import { gunzipSync } from 'node:zlib'
 import { findExecutable } from '../lsp/servers.ts'
 
@@ -36,13 +36,14 @@ export function dataDirectory(
   env: NodeJS.ProcessEnv = process.env,
   home: string = homedir()
 ): string {
+  const joinForPlatform = platform === 'win32' ? win32.join : posix.join
   const base =
     platform === 'darwin'
-      ? join(home, 'Library', 'Application Support')
+      ? joinForPlatform(home, 'Library', 'Application Support')
       : platform === 'win32'
-        ? (env.LOCALAPPDATA ?? join(home, 'AppData', 'Local'))
-        : (env.XDG_DATA_HOME ?? join(home, '.local', 'share'))
-  return join(base, 'orca-autocomplete', 'copilot-language-server')
+        ? (env.LOCALAPPDATA ?? joinForPlatform(home, 'AppData', 'Local'))
+        : (env.XDG_DATA_HOME ?? joinForPlatform(home, '.local', 'share'))
+  return joinForPlatform(base, 'orca-autocomplete', 'copilot-language-server')
 }
 
 const executableName = (platform: string): string => (platform === 'win32' ? `${SERVER_COMMAND}.exe` : SERVER_COMMAND)
