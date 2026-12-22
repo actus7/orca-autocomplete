@@ -20,6 +20,9 @@ const longList = {
   models: Array.from({ length: 40 }, (_, i) => `provider/model-${String(i + 1).padStart(2, '0')}`).concat(['provider/fast-mini'])
 }
 
+const copilot = { enabled: true, format: 'copilot', baseUrl: 'https://api.githubcopilot.com', model: 'copilot' }
+const copilotSnapshot = { host: 'api.githubcopilot.com', model: 'copilot', hasKey: false, destination: 'copilot' }
+
 function snapshot(fields: Record<string, unknown>) {
   return {
     state: 'on',
@@ -30,6 +33,7 @@ function snapshot(fields: Record<string, unknown>) {
     model: 'gpt-4o-mini',
     hasKey: true,
     destination: 'remote',
+    copilot: null,
     ...fields
   }
 }
@@ -93,6 +97,28 @@ export default defineCheck({
         since: 1_760_000_000_000,
         summary: { shown: 120, accepted: 31, partial: 9, kept: 24, undone: 7, stale: 12, p50: 480, p95: 1210, samples: 50 }
       }
+    }
+  },
+  'copilot-signed-in': {
+    settings: copilot,
+    requests: {
+      'status.get': snapshot({ ...copilotSnapshot, lastMs: 420, suggested: 9, copilot: { state: 'signed-in', user: 'octocat' } }),
+      'copilot.status': { auth: { state: 'signed-in', user: 'octocat' }, server: 'downloaded' }
+    }
+  },
+  'copilot-sign-in': {
+    settings: copilot,
+    requests: {
+      'status.get': snapshot({ ...copilotSnapshot, state: 'setup', destination: 'none', copilot: { state: 'signed-out' } }),
+      'copilot.status': { auth: { state: 'signed-out' }, server: 'path' },
+      'copilot.signIn': { ok: true, message: '', userCode: 'ABCD-1234', verificationUri: 'https://github.com/login/device' }
+    }
+  },
+  'copilot-missing': {
+    settings: copilot,
+    requests: {
+      'status.get': snapshot({ ...copilotSnapshot, state: 'setup', destination: 'none', copilot: { state: 'missing' } }),
+      'copilot.status': { auth: { state: 'missing' }, server: null }
     }
   },
   off: {

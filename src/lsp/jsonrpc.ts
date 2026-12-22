@@ -60,13 +60,37 @@ export class RpcConnection {
     }
   }
 
-  request(method: string, params: unknown): Promise<unknown> {
+  /**
+   * A request; when `signal` aborts first, the server is told to drop it (`$/cancelRequest`) and the
+   * promise rejects with the signal's reason, so a timeout still reads as a `TimeoutError`.
+   */
+  request(method: string, params: unknown, signal?: AbortSignal): Promise<unknown> {
     if (this.closed) {
       return Promise.reject(new Error('the language server is not running'))
     }
+    if (signal?.aborted) {
+      return Promise.reject(signal.reason)
+    }
     const id = this.nextId++
     return new Promise((resolve, reject) => {
-      this.pending.set(id, { resolve, reject })
+      const onAbort = (): void => {
+        if (this.pending.delete(id)) {
+          this.notify('$/cancelRequest', { id })
+          reject(signal?.reason)
+        }
+      }
+      signal?.addEventListener('abort', onAbort, { once: true })
+      const settle = (): void => signal?.removeEventListener('abort', onAbort)
+      this.pending.set(id, {
+        resolve: (value) => {
+          settle()
+          resolve(value)
+        },
+        reject: (error) => {
+          settle()
+          reject(error)
+        }
+      })
       this.send({ jsonrpc: '2.0', id, method, params })
     })
   }

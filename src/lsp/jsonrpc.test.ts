@@ -71,3 +71,15 @@ test('junk before a header is skipped', () => {
   connection.feed(frame({ jsonrpc: '2.0', method: 'ok', params: null }))
   assert.deepEqual(notifications.map((n) => n.method), ['ok'])
 })
+
+test('an aborted request tells the server to cancel it and rejects with the reason', async () => {
+  const { connection, sent } = connect()
+  const controller = new AbortController()
+  const answer = connection.request('slow', {}, controller.signal)
+  controller.abort(new DOMException('too slow', 'TimeoutError'))
+  await assert.rejects(answer, (error: Error) => error.name === 'TimeoutError')
+  assert.match(sent[1], /"method":"\$\/cancelRequest","params":\{"id":1\}/)
+  // A late answer for the cancelled request is ignored.
+  connection.feed(frame({ jsonrpc: '2.0', id: 1, result: 'late' }))
+  await assert.rejects(connection.request('x', {}, AbortSignal.abort(new Error('gone'))), /gone/)
+})

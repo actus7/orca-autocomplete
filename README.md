@@ -4,7 +4,7 @@
 
 Gray suggestions as you type, from the AI provider you choose. Press **Tab** to accept one, **Esc** to dismiss it. And a code editor that is useful with the AI off: completion and errors from your language servers, snippets, postfix templates, and a rename carried over to the other uses of a name.
 
-Works with **OpenAI**, **Anthropic**, **OpenRouter**, **Mistral / Codestral**, **Ollama** (free, on your computer) and any API that speaks the OpenAI or Anthropic format.
+Works with **OpenAI**, **Anthropic**, **OpenRouter**, **Mistral / Codestral**, **Ollama** (free, on your computer), **GitHub Copilot** (your own Copilot plan, through GitHub's official language server) and any API that speaks the OpenAI or Anthropic format.
 
 ## Install
 
@@ -71,10 +71,20 @@ The next edit covers one line of the open file, or the other uses of a renamed n
 | Mistral / Codestral | Yes | `codestral-latest` is made to fill in code between the text before and after the cursor. |
 | Other, OpenAI-compatible | Optional | Any gateway or proxy with a `/chat/completions` endpoint. |
 | Other, Anthropic-compatible | Optional | Any endpoint with a `/v1/messages` endpoint. |
+| GitHub Copilot | No, sign in with GitHub | Uses your Copilot plan (Free, Pro, Student ...). See below. |
+
+### GitHub Copilot
+
+Pick **GitHub Copilot** in the panel. Suggestions then come from GitHub's own [Copilot language server](https://github.com/github/copilot-language-server-release), started on your computer and spoken to over stdio, the way the Copilot plugins for Neovim, JetBrains and other editors work. The plugin never calls Copilot's API itself and never sees a GitHub token.
+
+- **The server.** A `copilot-language-server` on your PATH (`npm install -g @github/copilot-language-server`) is used first. Without one, the panel offers to download GitHub's build for your computer from the npm registry (`@github/copilot-language-server-<platform>-<arch>`, about 140 MB, one executable that needs no Node.js). The download is checked against the SHA-512 the registry publishes and kept in your application data folder (`~/Library/Application Support/orca-autocomplete` on macOS).
+- **Signing in.** If you already use Copilot in another editor, the server finds that sign-in by itself. Otherwise press **Sign in with GitHub**: the panel shows a code and a link to github.com/login/device, and updates once GitHub confirms. The server keeps the sign-in in `~/.config/github-copilot`, shared with your other Copilot editors.
+- **What is sent.** The same window as for every provider (about 6,000 characters before the cursor and 2,000 after), with the same check for secrets: near a key or token nothing is sent. The server is given only that text, under a made-up file name, never your workspace folders. Like every Copilot editor, it tells GitHub which suggestions were shown and accepted (whole or in part).
+- **Speed.** The 1.8-second limit applies; the first suggestion after the server starts can take about a second longer.
 
 **Pick the model from the list, or type its name.** A short list (up to 15 models) is just a picker, with a small link for a model it does not show. A long list gets a search box and a second tab to type the name. If the list cannot be loaded, you get a plain text field. Models are listed with how fast they are: a time followed by a × (for example `0.6s (14×)`) is the median of your own real suggestions, which is the most honest number. Where it makes sense (Ollama, OpenRouter and other long lists, not OpenAI or Anthropic) **Test speed** times up to 12 models with one short request each, your current model first. A star marks the fastest, a cross marks models that failed or answered something unusable, and **Use the fastest** selects the best.
 
-**Two ways to ask.** Chat providers (OpenAI, Anthropic, OpenRouter, the *Other* options) are told to answer with only the code to insert. Ollama and Mistral are given the text before and the text after the cursor as separate fields and fill the gap themselves, which is what they are trained for.
+**Ways to ask.** GitHub Copilot is asked through its language server (above). Chat providers (OpenAI, Anthropic, OpenRouter, the *Other* options) are told to answer with only the code to insert. Ollama and Mistral are given the text before and the text after the cursor as separate fields and fill the gap themselves, which is what they are trained for.
 
 **Speed matters more than size.** A suggestion that takes longer than 1.8 seconds arrives after you have moved on, so the plugin drops it. Choose a small, fast model. The panel pre-fills a sensible one for each provider.
 
@@ -166,6 +176,7 @@ npm run typecheck   # types for the worker, the panel and the editor
 npm run test:panel  # the panel, drawn by Orca's own runtime (needs the `orca` command line; it runs the Node tests again too)
 npm run test:browser # the editor code, and then the built bundle, in a real Chrome/Chromium/Edge (about 40 s; skips itself if there is none)
 npm run build       # bundles Monaco and the editor into editor/dist (commit the result)
+node browser-tests/copilot-live.mjs --out copilot.png  # by hand, signed in to Copilot: a real Copilot suggestion in the editor code, screenshotted
 npm run bench -- --base-url http://localhost:11434/v1 --model qwen2.5-coder:1.5b --yes   # see bench/run.mjs
 ```
 
@@ -174,6 +185,8 @@ Orca installs a plugin as plain files, so `editor/dist` is committed; its source
 ### Permissions
 
 The plugin asks Orca for: its own settings, secrets and storage; and `workspace:read`, only to learn the folders of your local workspaces so a language server can be started in the right one. It does not ask to open files, run commands or change workspaces.
+
+GitHub Copilot needs no new permission: like the language servers, GitHub's Copilot server is a process the worker starts on your computer, and its download is an ordinary request to registry.npmjs.org from the worker.
 
 To match Orca's editor, the worker asks Orca for the typography its file editor uses (`editor.readTypography`, which needs no permission) and listens for `editor.typography.changed`. It reads none of Orca's files.
 

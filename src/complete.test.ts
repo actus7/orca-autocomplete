@@ -289,7 +289,7 @@ test('a fill-in-the-middle answer goes through the same clean-up as any other', 
 })
 
 test('parseFormat accepts the four formats and turns anything else into the chat format', () => {
-  assert.deepEqual(['openai', 'anthropic', 'ollama', 'mistral-fim'].map(parseFormat), ['openai', 'anthropic', 'ollama', 'mistral-fim'])
+  assert.deepEqual(['openai', 'anthropic', 'ollama', 'mistral-fim', 'copilot'].map(parseFormat), ['openai', 'anthropic', 'ollama', 'mistral-fim', 'copilot'])
   assert.deepEqual([undefined, null, 'x', 3].map(parseFormat), ['openai', 'openai', 'openai', 'openai'])
 })
 

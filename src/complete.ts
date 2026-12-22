@@ -6,10 +6,12 @@ import { findSecretAround } from './neversend.ts'
  * - `openai`: a chat model (`/chat/completions`), told to answer with only the code to insert;
  * - `anthropic`: the same through `/v1/messages`;
  * - `ollama`: Ollama's `/api/generate` with a prompt and a suffix, so the model fills in the middle itself;
- * - `mistral-fim`: Mistral's `/v1/fim/completions` (Codestral), the same idea.
+ * - `mistral-fim`: Mistral's `/v1/fim/completions` (Codestral), the same idea;
+ * - `copilot`: GitHub Copilot, through GitHub's own Copilot language server on this computer (src/copilot/),
+ *   never by HTTP from here.
  */
-export type ProviderFormat = 'openai' | 'anthropic' | 'ollama' | 'mistral-fim'
-const FORMATS: readonly ProviderFormat[] = ['openai', 'anthropic', 'ollama', 'mistral-fim']
+export type ProviderFormat = 'openai' | 'anthropic' | 'ollama' | 'mistral-fim' | 'copilot'
+const FORMATS: readonly ProviderFormat[] = ['openai', 'anthropic', 'ollama', 'mistral-fim', 'copilot']
 
 /** A stored or typed value as a format; anything unknown is the chat format. */
 export function parseFormat(value: unknown): ProviderFormat {
@@ -257,6 +259,20 @@ export type FetchLike = (
   init: { method: 'POST'; headers: Record<string, string>; body: string; signal?: AbortSignal }
 ) => Promise<{ ok: boolean; status: number; json(): Promise<unknown>; text(): Promise<string> }>
 
+/**
+ * The text around the cursor that may leave the computer, or null when something that looks like a secret is
+ * in or near it. Every provider, Copilot included, sends only this.
+ */
+export function sendableWindow(ctx: CompletionContext): { prefix: string; suffix: string } | null {
+  const before = ctx.prefix.slice(-(PREFIX_CHARS + SECRET_MARGIN_CHARS))
+  const after = ctx.suffix.slice(0, SUFFIX_CHARS + SECRET_MARGIN_CHARS)
+  // The related declarations are sent too, so they are checked like the rest.
+  if (findSecretAround(before, after, `${ctx.path}\n${ctx.related ?? ''}`)) {
+    return null
+  }
+  return windowOf(ctx)
+}
+
 export async function complete(
   provider: Provider,
   ctx: CompletionContext,
@@ -264,10 +280,7 @@ export async function complete(
   fetchImpl: FetchLike = fetch
 ): Promise<string> {
   // Why here: every request to a provider goes through this function.
-  const before = ctx.prefix.slice(-(PREFIX_CHARS + SECRET_MARGIN_CHARS))
-  const after = ctx.suffix.slice(0, SUFFIX_CHARS + SECRET_MARGIN_CHARS)
-  // The related declarations are sent too, so they are checked like the rest.
-  if (findSecretAround(before, after, `${ctx.path}\n${ctx.related ?? ''}`)) {
+  if (!sendableWindow(ctx)) {
     return ''
   }
   const { url, init } = buildRequest(provider, ctx)

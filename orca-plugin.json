@@ -4,7 +4,7 @@
   "name": "Autocomplete",
   "version": "0.4.0",
   "execution": "trusted-worker",
-  "description": "Gray inline suggestions as you type, powered by the AI provider you choose (OpenAI, Anthropic, OpenRouter, Mistral, Ollama or any compatible API), plus snippets, postfix templates and language servers with the AI off.",
+  "description": "Gray inline suggestions as you type, powered by the AI provider you choose (OpenAI, Anthropic, OpenRouter, Mistral, Ollama, GitHub Copilot or any compatible API), plus snippets, postfix templates and language servers with the AI off.",
   "license": "MIT",
   "repository": "https://github.com/actus7/orca-autocomplete",
   "engines": {
@@ -43,13 +43,15 @@
           "openai",
           "anthropic",
           "ollama",
-          "mistral-fim"
+          "mistral-fim",
+          "copilot"
         ],
         "enumLabels": [
           "OpenAI-compatible (/chat/completions)",
           "Anthropic-compatible (/v1/messages)",
           "Ollama (/api/generate, fills in the middle)",
-          "Mistral / Codestral (/v1/fim/completions)"
+          "Mistral / Codestral (/v1/fim/completions)",
+          "GitHub Copilot (GitHub's Copilot language server)"
         ],
         "default": "openai"
       },

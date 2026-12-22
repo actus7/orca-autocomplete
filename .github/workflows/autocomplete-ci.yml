@@ -1,0 +1,38 @@
+name: Autocomplete CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  offline:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    name: Offline autocomplete on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out the exact public repository revision
+        env:
+          TEST_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          git init .
+          git fetch --no-tags --depth=1 https://github.com/actus7/orca-autocomplete.git "$TEST_SHA"
+          git checkout --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$TEST_SHA"
+      - name: Validate the preinstalled Node runtime and locked dependencies
+        run: |
+          node -e 'let [major, minor] = process.versions.node.split(".").map(Number); if (major < 22 || (major === 22 && minor < 18)) process.exit(1)'
+          npm ci --ignore-scripts
+      - run: npm test
+      - run: npm run build

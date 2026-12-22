@@ -28,10 +28,13 @@ function pause(ms: number, token: Monaco.CancellationToken): Promise<boolean> {
   })
 }
 
-/** What happened to a suggestion; a failure to say so must never disturb typing. */
-function report(id: number, kind: Kind): void {
+/**
+ * What happened to a suggestion; a failure to say so must never disturb typing. `length`, for a partial
+ * acceptance: how much of the suggestion has been taken so far, counted from its start.
+ */
+function report(id: number, kind: Kind, length?: number): void {
   if (id > 0) {
-    void orca.plugin.request('metrics.event', { id, kind }).catch(() => undefined)
+    void orca.plugin.request('metrics.event', length === undefined ? { id, kind } : { id, kind, length }).catch(() => undefined)
   }
 }
 
@@ -65,10 +68,11 @@ export function registerInlineAi(
     pacer.noteChange(event.changes.length > 0 && event.changes.every((change) => change.text === ''), Date.now())
   )
 
-  const itemFor = (id: number, text: string, position: Monaco.Position): Monaco.languages.InlineCompletion => ({
+  // `consumed`: how much of the suggestion was already typed or taken before this item, which starts at the cursor.
+  const itemFor = (id: number, text: string, position: Monaco.Position, consumed = 0): Monaco.languages.InlineCompletion => ({
     insertText: text,
     range: new monaco.Range(position.lineNumber, position.column, position.lineNumber, position.column),
-    command: { id: ACCEPTED_COMMAND, title: '', arguments: [id, text] }
+    command: { id: ACCEPTED_COMMAND, title: '', arguments: [id, text, consumed] }
   })
 
   const accepted = monaco.editor.registerCommand(ACCEPTED_COMMAND, (_accessor, id: number, text: string) => {
@@ -89,7 +93,7 @@ export function registerInlineAi(
         const typed = model.getValueInRange(monaco.Range.fromPositions(model.getPositionAt(offered.offset), position))
         const rest = remainder(offered, cursor, typed)
         if (rest) {
-          return { items: [itemFor(offered.id, rest, position)] }
+          return { items: [itemFor(offered.id, rest, position, offered.text.length - rest.length)] }
         }
         offered = null
       }
@@ -130,8 +134,8 @@ export function registerInlineAi(
       }
     },
     // Taking a word or a line of it: counted, but not judged for how long it lasts (only a whole acceptance is).
-    handlePartialAccept(_completions, item) {
-      report(idOf(item), 'partial')
+    handlePartialAccept(_completions, item, acceptedCharacters) {
+      report(idOf(item), 'partial', (Number(item.command?.arguments?.[2]) || 0) + acceptedCharacters)
     },
     // Monaco calls this when a suggestion list is done; there is nothing to release.
     freeInlineCompletions() {}

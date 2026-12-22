@@ -1,12 +1,15 @@
 import type { OrcaEditorSettings, PluginEvents } from 'orca'
 import type { Activate, OrcaWorkerApi } from 'orca/worker'
-import { complete, parseFormat, type CompletionContext, type Provider, type ProviderFormat } from './complete.ts'
+import { complete, parseFormat, sendableWindow, type CompletionContext, type Provider, type ProviderFormat } from './complete.ts'
+import { CopilotClient, type CopilotAuth } from './copilot/client.ts'
+import { documentFor, suggestionFrom, type CopilotItem } from './copilot/convert.ts'
+import { downloadServer, findServer } from './copilot/install.ts'
 import { asPredictInput, predictEdit } from './nextedit.ts'
 import { errorMessage, explainFailure, hostOf, isLoopbackHost } from './explain.ts'
 import { pickLocale, translator, type Translate } from './i18n.ts'
 import { LspManager } from './lsp/manager.ts'
 import { BENCH_BATCH_SIZE, isExpectedAnswer, listModels, median } from './models.ts'
-import { presetFor, sameAddress } from './presets.ts'
+import { COPILOT_ADDRESS, presetFor, sameAddress } from './presets.ts'
 import { REQUEST_TIMEOUT_MS, STATE_TONES, type State } from './status.ts'
 import { bump, emptyStats, EVENT_KINDS, isStats, summarize, withLatency, type Stats as Metrics } from './metrics.ts'
 
@@ -42,6 +45,8 @@ const USAGE_MODELS = 40
 const STATS_KEY = 'stats'
 // A suggestion is judged for about half a minute after it is shown; its id is only needed that long.
 const SUGGESTION_IDS_KEPT = 200
+// Sent to GitHub's Copilot server as the plugin's name and version, as every Copilot editor plugin does.
+export const PLUGIN_VERSION = '0.4.0'
 
 type Usage = Record<string, number[]>
 
@@ -56,7 +61,9 @@ function isUsage(value: unknown): value is Usage {
 /** Where usage and statistics of a model are kept: the provider's host and the model. */
 const modelKey = (baseUrl: string, model: string): string => `${hostOf(baseUrl)}|${model}`
 
-type Suggestion = { text: string; model: string }
+/** A Copilot answer behind a suggestion: its item, and how much of the item's text was already typed. */
+type FromCopilot = { item: CopilotItem; lead: number }
+type Suggestion = { text: string; model: string; copilot?: FromCopilot }
 const NO_SUGGESTION: Suggestion = { text: '', model: '' }
 
 type Config = { enabled: boolean; provider: Provider }
@@ -75,6 +82,11 @@ async function savedKey(orca: OrcaWorkerApi, baseUrl: string): Promise<string> {
 
 async function readConfig(orca: OrcaWorkerApi): Promise<Config | null> {
   const settings = await orca.settings.get()
+  const enabled = settings.enabled !== false
+  if (parseFormat(settings.format) === 'copilot') {
+    // Why fixed: GitHub's server picks the model and the address; neither is the person's to set here.
+    return { enabled, provider: { format: 'copilot', baseUrl: COPILOT_ADDRESS, model: 'copilot', apiKey: '', maxTokens: 0 } }
+  }
   const baseUrl = String(settings.baseUrl ?? '').trim()
   const model = String(settings.model ?? '').trim()
   if (!/^https?:\/\//i.test(baseUrl) || !model) {
@@ -82,7 +94,7 @@ async function readConfig(orca: OrcaWorkerApi): Promise<Config | null> {
   }
   const format = parseFormat(settings.format)
   return {
-    enabled: settings.enabled !== false,
+    enabled,
     provider: {
       format,
       baseUrl,
@@ -93,14 +105,24 @@ async function readConfig(orca: OrcaWorkerApi): Promise<Config | null> {
   }
 }
 
+/** Copilot's sign-in as last heard, null until its server was asked. Kept here so the status can be computed at once. */
+let copilotAuth: CopilotAuth | null = null
+
+/** Whether something the person must do is missing: a key, or for Copilot, signing in to GitHub. */
 function keyMissing(config: Config): boolean {
+  if (config.provider.format === 'copilot') {
+    return copilotAuth?.state !== 'signed-in'
+  }
   return presetFor(config.provider.format, config.provider.baseUrl).keyKind === 'required' && !config.provider.apiKey
 }
 
 /** Whether any code leaves the computer, and if so where: what the person most wants to know about a provider. */
-function destinationOf(config: Config | null): 'none' | 'local' | 'remote' {
+function destinationOf(config: Config | null): 'none' | 'local' | 'remote' | 'copilot' {
   if (!config || !config.enabled || keyMissing(config)) {
     return 'none'
+  }
+  if (config.provider.format === 'copilot') {
+    return 'copilot'
   }
   return isLoopbackHost(hostOf(config.provider.baseUrl)) ? 'local' : 'remote'
 }
@@ -142,10 +164,13 @@ function tooltipOf(state: State, config: Config | null, stats: Stats, t: Transla
 
 // The language servers belong to the running worker; deactivate stops them with it.
 let lspManager: LspManager | null = null
+let copilotClient: CopilotClient | null = null
 
 export function deactivate(): void {
   lspManager?.dispose()
   lspManager = null
+  copilotClient?.dispose()
+  copilotClient = null
 }
 
 type Typography = PluginEvents['editor.typography.changed']
@@ -170,7 +195,7 @@ const isLocalHost = (hostId: string | null): boolean => hostId === null || hostI
 
 const activate: Activate = (orca) => {
   // ponytail: insertion-ordered Map as LRU; swap for a real cache only if hit rate matters.
-  const cache = new Map<string, string>()
+  const cache = new Map<string, { text: string; copilot?: FromCopilot }>()
   const stats: Stats = { suggested: 0, lastMs: null, lastError: null, lastSlow: false }
   let lastLog = { message: '', at: 0 }
   let inflight: AbortController | null = null
@@ -203,6 +228,7 @@ const activate: Activate = (orca) => {
       host: config ? hostOf(config.provider.baseUrl) : '',
       model: config?.provider.model ?? '',
       destination: destinationOf(config),
+      copilot: config?.provider.format === 'copilot' ? (copilotAuth ?? { state: 'starting' as const }) : null,
       // Why not just the config's key: with no model chosen yet there is no config, and a key may still be saved.
       hasKey: Boolean(config ? config.provider.apiKey : await savedKey(orca, String((await orca.settings.get('baseUrl')) ?? '')))
     }
@@ -298,16 +324,47 @@ const activate: Activate = (orca) => {
       return { ok: false, message: t('test.needsSetup'), ms: null }
     }
     if (keyMissing(config)) {
-      return { ok: false, message: t('setup.withKey'), ms: null }
+      return { ok: false, message: t(config.provider.format === 'copilot' ? 'copilot.signInFirst' : 'setup.withKey'), ms: null }
     }
     const startedAt = Date.now()
     try {
+      if (config.provider.format === 'copilot') {
+        await askCopilot(TEST_EVENT, AbortSignal.timeout(TEST_TIMEOUT_MS))
+        return { ok: true, message: '', ms: Date.now() - startedAt }
+      }
       await complete(config.provider, TEST_EVENT, AbortSignal.timeout(TEST_TIMEOUT_MS))
       return { ok: true, message: '', ms: Date.now() - startedAt }
     } catch (error) {
       const host = hostOf(config.provider.baseUrl)
       return { ok: false, message: explainFailure(error, t, host, TEST_TIMEOUT_MS, config.provider.format), ms: null }
     }
+  }
+
+  // GitHub's Copilot language server, started when Copilot is the provider. Its sign-in changes the status.
+  const copilot = new CopilotClient({
+    find: () => findServer(),
+    log: (message) => orca.log(message),
+    onChange: (auth) => {
+      copilotAuth = auth
+      void refreshStatus()
+    },
+    editorVersion: orca.api ? `host-api-${orca.api.major}.${orca.api.minor}` : 'unknown',
+    pluginVersion: PLUGIN_VERSION
+  })
+  copilotClient = copilot
+  // The Copilot item behind each suggestion id, so shown and accepted reach Copilot as it asks.
+  const copilotItems = new Map<number, FromCopilot>()
+
+  /** Copilot's suggestion for the text around the cursor, under the same secret check and size limit as every provider. */
+  async function askCopilot(event: CompletionContext, signal: AbortSignal): Promise<{ text: string; copilot?: FromCopilot }> {
+    const window = sendableWindow(event)
+    if (!window) {
+      return { text: '' }
+    }
+    const doc = documentFor(window.prefix, window.suffix)
+    const item = await copilot.complete({ path: event.path, languageId: event.languageId ?? 'plaintext', text: doc.text, position: doc.position }, signal)
+    const found = item ? suggestionFrom(item, doc) : null
+    return found && item ? { text: found.text, copilot: { item, lead: found.lead } } : { text: '' }
   }
 
   /** One suggestion for the text around a cursor; '' when there is none. */
@@ -323,7 +380,7 @@ const activate: Activate = (orca) => {
     if (cached !== undefined) {
       cache.delete(key)
       cache.set(key, cached)
-      return { text: cached, model }
+      return { ...cached, model }
     }
     // Why: only the newest keystroke's answer is ever shown, so stop the older request.
     inflight?.abort()
@@ -332,7 +389,8 @@ const activate: Activate = (orca) => {
     const startedAt = Date.now()
     try {
       const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(REQUEST_TIMEOUT_MS)])
-      const suggestion = await complete(config.provider, event, signal)
+      const answer = config.provider.format === 'copilot' ? await askCopilot(event, signal) : { text: await complete(config.provider, event, signal) }
+      const suggestion = answer.text
       stats.lastMs = Date.now() - startedAt
       stats.lastError = null
       stats.lastSlow = false
@@ -344,11 +402,11 @@ const activate: Activate = (orca) => {
       stats.suggested += 1
       updateStats((metrics) => withLatency(metrics, model, stats.lastMs ?? 0))
       void refreshStatus()
-      cache.set(key, suggestion)
+      cache.set(key, answer)
       if (cache.size > CACHE_SIZE) {
         cache.delete(cache.keys().next().value as string)
       }
-      return { text: suggestion, model }
+      return { ...answer, model }
     } catch (error) {
       if (error instanceof Error && error.name === 'TimeoutError') {
         // Why: slowness is expected with some providers and is shown on the status item, not logged.
@@ -447,8 +505,15 @@ const activate: Activate = (orca) => {
   })
 
   orca.panels.handle('completion.ask', async (context) => {
-    const { text, model } = await suggest(context)
-    return { suggestion: text, id: text ? remember(model) : 0 }
+    const { text, model, copilot: from } = await suggest(context)
+    const id = text ? remember(model) : 0
+    if (id && from) {
+      copilotItems.set(id, from)
+      if (copilotItems.size > SUGGESTION_IDS_KEPT) {
+        copilotItems.delete(copilotItems.keys().next().value as number)
+      }
+    }
+    return { suggestion: text, id }
   })
 
   // The next edit, asked of the model only when the person turned it on and the provider is a chat one. It
@@ -486,13 +551,56 @@ const activate: Activate = (orca) => {
     }
   })
 
-  orca.panels.handle('metrics.event', async ({ id, kind }) => {
+  orca.panels.handle('metrics.event', async ({ id, kind, length }) => {
     const model = suggestionModels.get(id)
     // Why check: the message comes from a page, so an unknown id or kind is ignored rather than trusted.
     if (model && EVENT_KINDS.includes(kind)) {
       updateStats((metrics) => bump(metrics, model, kind))
     }
+    // Copilot asks to hear what was shown and accepted; its count starts at the start of its own text.
+    const from = copilotItems.get(id)
+    if (from && kind === 'shown') {
+      copilot.shown(from.item)
+    } else if (from && kind === 'accepted') {
+      copilot.accepted(from.item)
+    } else if (from && kind === 'partial' && typeof length === 'number' && length > 0) {
+      copilot.partiallyAccepted(from.item, from.lead + Math.floor(length))
+    }
     return {}
+  })
+
+  orca.panels.handle('copilot.status', async () => {
+    const server = await findServer()
+    return { auth: server ? await copilot.refresh() : { state: 'missing' as const }, server: server?.source ?? null }
+  })
+
+  orca.panels.handle('copilot.signIn', async () => {
+    try {
+      return { ok: true, ...(await copilot.signIn()), message: '' }
+    } catch (error) {
+      return { ok: false, message: errorMessage(error) }
+    }
+  })
+
+  orca.panels.handle('copilot.signOut', async () => {
+    await copilot.signOut()
+    cache.clear()
+    return { auth: copilot.auth }
+  })
+
+  let installing: Promise<{ ok: boolean; message: string }> | null = null
+  orca.panels.handle('copilot.install', async () => {
+    installing ??= downloadServer()
+      .then(async ({ version }) => {
+        orca.log(`downloaded GitHub's Copilot language server ${version}`)
+        await copilot.refresh()
+        return { ok: true, message: version }
+      })
+      .catch((error: unknown) => ({ ok: false, message: errorMessage(error) }))
+      .finally(() => {
+        installing = null
+      })
+    return installing
   })
 
   orca.panels.handle('stats.get', async () => {
@@ -622,7 +730,20 @@ const activate: Activate = (orca) => {
     }
   }
 
-  orca.settings.onDidChange(() => void refreshStatus())
+  // Copilot's server runs only while Copilot is the provider; starting it early saves its first second of startup.
+  async function followProvider(): Promise<void> {
+    if (parseFormat(await orca.settings.get('format')) === 'copilot') {
+      void copilot.start()
+    } else {
+      copilot.dispose()
+      copilotAuth = null
+    }
+  }
+  orca.settings.onDidChange(() => {
+    void followProvider()
+    void refreshStatus()
+  })
+  void followProvider()
   // Why the filter: usage and statistics are written on every suggestion, and none of it changes the status.
   orca.storage.onDidChange(({ key }) => {
     if (key !== USAGE_KEY && key !== STATS_KEY) {

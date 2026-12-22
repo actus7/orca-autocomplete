@@ -1,6 +1,10 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import activate from './main.ts'
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { delimiter, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import activate, { deactivate } from './main.ts'
 
 type Json = Record<string, unknown>
 const asked = {
@@ -740,5 +744,59 @@ test('a failing provider gives no edit, no error to the editor, and one line in 
     assert.ok(worker.logs.some((line) => line.includes('next edit failed')), 'the failure is in the log')
   } finally {
     globalThis.fetch = real
+  }
+})
+/** A `copilot-language-server` on PATH that is the test stand-in, signed in as octocat. */
+function fakeCopilotOnPath(): () => void {
+  const dir = mkdtempSync(join(tmpdir(), 'orca-copilot-bin-'))
+  const fake = fileURLToPath(new URL('./copilot/fixtures/fake-copilot.ts', import.meta.url))
+  const script = join(dir, 'copilot-language-server')
+  writeFileSync(script, `#!/bin/sh\nexec "${process.execPath}" "${fake}" --signed-in\n`)
+  chmodSync(script, 0o755)
+  const path = process.env.PATH
+  process.env.PATH = `${dir}${delimiter}${path ?? ''}`
+  return () => {
+    process.env.PATH = path
+    rmSync(dir, { recursive: true, force: true })
+  }
+}
+
+test('with Copilot, suggestions come from GitHub\'s server over stdio, never by HTTP, and it hears shown and accepted', { skip: process.platform === 'win32' }, async () => {
+  const restorePath = fakeCopilotOnPath()
+  const real = globalThis.fetch
+  let fetched = 0
+  globalThis.fetch = async () => {
+    fetched += 1
+    throw new Error('no HTTP expected')
+  }
+  try {
+    const worker = await mountWorker({ enabled: true, format: 'copilot', baseUrl: '', model: '', maxTokens: 64 })
+    const status = (await worker.request('copilot.status')) as { auth: unknown; server: string }
+    assert.deepEqual(status, { auth: { state: 'signed-in', user: 'octocat' }, server: 'path' })
+    const snapshot = (await worker.request('status.get')) as { state: string; destination: string; copilot: unknown }
+    assert.equal(snapshot.state, 'on')
+    assert.equal(snapshot.destination, 'copilot')
+    const answer = (await worker.request('completion.ask', {
+      path: 'untitled.py',
+      languageId: 'python',
+      prefix: 'def add(a, b):\n    return ',
+      suffix: '\n'
+    })) as { suggestion: string; id: number }
+    assert.equal(answer.suggestion, 'a + b')
+    await worker.request('metrics.event', { id: answer.id, kind: 'shown' })
+    await worker.request('metrics.event', { id: answer.id, kind: 'partial', length: 2 })
+    // A secret near the cursor sends nothing, to Copilot as to any provider.
+    const secret = (await worker.request('completion.ask', {
+      path: 'untitled.py',
+      languageId: 'python',
+      prefix: 'key = "ghp_0123456789abcdefghijABCDEFGHIJ012345"\nx = ',
+      suffix: ''
+    })) as { suggestion: string }
+    assert.equal(secret.suggestion, '')
+    assert.equal(fetched, 0)
+  } finally {
+    deactivate()
+    globalThis.fetch = real
+    restorePath()
   }
 })
