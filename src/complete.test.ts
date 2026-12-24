@@ -56,6 +56,30 @@ test('anthropic request adds /v1 only when the base lacks it', () => {
   assert.equal(buildRequest(anthropic, ctx).init.headers['x-api-key'], 'k')
 })
 
+test('anthropic request turns thinking off, so a small budget is not spent on thinking', () => {
+  assert.deepEqual(JSON.parse(buildRequest(anthropic, ctx).init.body).thinking, { type: 'disabled' })
+  assert.equal('thinking' in JSON.parse(buildRequest(openai, ctx).init.body), false)
+})
+
+test('a model that refuses thinking off is asked once more without it, and then always without it', async () => {
+  const provider: Provider = { ...anthropic, model: 'thinks-always' }
+  const bodies: Record<string, unknown>[] = []
+  const fetchImpl: FetchLike = async (_url, init) => {
+    const body = JSON.parse(init.body) as Record<string, unknown>
+    bodies.push(body)
+    const refused = 'thinking' in body
+    return {
+      ok: !refused,
+      status: refused ? 400 : 200,
+      json: async () => ({ content: [{ type: 'text', text: '42' }] }),
+      text: async () => ''
+    }
+  }
+  assert.equal(await complete(provider, ctx, new AbortController().signal, fetchImpl), '42')
+  assert.equal(await complete(provider, ctx, new AbortController().signal, fetchImpl), '42')
+  assert.deepEqual(bodies.map((body) => 'thinking' in body), [true, false, false])
+})
+
 test('extractText reads each format and tolerates odd shapes', () => {
   assert.equal(extractText('openai', { choices: [{ message: { content: 'a' } }] }), 'a')
   assert.equal(

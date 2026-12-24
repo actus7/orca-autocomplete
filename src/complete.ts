@@ -111,13 +111,20 @@ const bearer = (apiKey: string): Record<string, string> => (apiKey ? { authoriza
 // The chat formats send none: current Claude and OpenAI reasoning models reject it with HTTP 400.
 const FIM_TEMPERATURE = 0.2
 
+// Claude models that think by default (Haiku 5.5 and later) would spend the small answer budget on thinking and
+// return no text, so thinking is turned off. Some models (Opus 5.5 and later, Sonnet 5.5 and later, Fable) refuse
+// that with HTTP 400; such a model is remembered here and asked again without the field.
+const keepsThinking = new Set<string>()
+const modelKeyOf = (provider: Provider): string => `${provider.baseUrl}|${provider.model}`
+
 /** A chat request in the OpenAI or the Anthropic format (the other formats are not chat): a system message and a user message. */
 export function buildChatRequest(provider: Provider, system: string, user: string, maxTokens: number): Built {
   if (provider.format === 'anthropic') {
+    const thinking = keepsThinking.has(modelKeyOf(provider)) ? {} : { thinking: { type: 'disabled' } }
     return post(
       joinUrl(withV1(provider.baseUrl), '/messages'),
       { 'anthropic-version': ANTHROPIC_VERSION, ...(provider.apiKey ? { 'x-api-key': provider.apiKey } : {}) },
-      { model: provider.model, max_tokens: maxTokens, system, messages: [{ role: 'user', content: user }] }
+      { model: provider.model, max_tokens: maxTokens, ...thinking, system, messages: [{ role: 'user', content: user }] }
     )
   }
   return post(joinUrl(provider.baseUrl, '/chat/completions'), bearer(provider.apiKey), {
@@ -128,6 +135,29 @@ export function buildChatRequest(provider: Provider, system: string, user: strin
       { role: 'user', content: user }
     ]
   })
+}
+
+type FetchResponse = Awaited<ReturnType<FetchLike>>
+
+/**
+ * Sends a chat request. When an Anthropic model refuses the request with thinking turned off (HTTP 400), the model
+ * is remembered and the request is sent once more without that field.
+ */
+export async function sendChat(
+  provider: Provider,
+  build: () => Built,
+  fetchImpl: FetchLike,
+  signal: AbortSignal
+): Promise<FetchResponse> {
+  const first = build()
+  const response = await fetchImpl(first.url, { ...first.init, signal })
+  const key = modelKeyOf(provider)
+  if (response.status !== 400 || provider.format !== 'anthropic' || keepsThinking.has(key)) {
+    return response
+  }
+  keepsThinking.add(key)
+  const again = build()
+  return fetchImpl(again.url, { ...again.init, signal })
 }
 
 /** Whether a provider is asked as a chat, which is what the next-edit request needs. */
@@ -283,8 +313,7 @@ export async function complete(
   if (!sendableWindow(ctx)) {
     return ''
   }
-  const { url, init } = buildRequest(provider, ctx)
-  const response = await fetchImpl(url, { ...init, signal })
+  const response = await sendChat(provider, () => buildRequest(provider, ctx), fetchImpl, signal)
   if (!response.ok) {
     // Why status only: the body can echo the prompt, which holds the person's code.
     throw new ProviderHttpError(response.status)

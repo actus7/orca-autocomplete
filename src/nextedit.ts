@@ -3,7 +3,7 @@
 //
 // A model can invent a line, so the answer is never trusted: it must repeat the line it means word for
 // word, and only then is it an edit. Pure request/response logic; src/main.ts wires it to Orca.
-import { buildChatRequest, extractText, isChatFormat, looksInjected, ProviderHttpError, type FetchLike, type Provider } from './complete.ts'
+import { buildChatRequest, extractText, sendChat, isChatFormat, looksInjected, ProviderHttpError, type FetchLike, type Provider } from './complete.ts'
 import { findSecretAround } from './neversend.ts'
 
 export interface PredictInput {
@@ -125,8 +125,7 @@ export async function predictEdit(provider: Provider, input: PredictInput, signa
   if (findSecretAround(sent.join('\n'), '', input.path)) {
     return null
   }
-  const { url, init } = buildChatRequest(provider, SYSTEM_PROMPT, buildPredictPrompt(input), MAX_TOKENS)
-  const response = await fetchImpl(url, { ...init, signal })
+  const response = await sendChat(provider, () => buildChatRequest(provider, SYSTEM_PROMPT, buildPredictPrompt(input), MAX_TOKENS), fetchImpl, signal)
   if (!response.ok) {
     throw new ProviderHttpError(response.status)
   }
